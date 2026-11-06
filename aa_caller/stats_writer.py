@@ -10,7 +10,6 @@ from .genetic_code import codon_to_aminoacid
 from .metrics import (
     classify_flags,
     diversity_from_codon_counts,
-    mean_or_zero,
     wilson_ci,
 )
 from .reference import FullReference
@@ -70,7 +69,11 @@ def write_stats_tsv(
         writer = csv.DictWriter(handle, fieldnames=STATS_FIELDS, delimiter="\t")
         writer.writeheader()
         for protein_name, entries in protein_pairs:
-            codon_divs: list[dict[str, float]] = []
+            # Running sums for the gene-level row: storing one dict per codon
+            # would scale with protein length for no benefit.
+            n_codons = 0
+            sum_shannon = sum_shannon_norm = 0.0
+            sum_gini = sum_pi_nt = sum_pi_aa = 0.0
             ordered = sorted(
                 entries.items(),
                 key=lambda item: (item[1].get("aa_pos", item[0]), item[0]),
@@ -84,7 +87,12 @@ def write_stats_tsv(
                 codon_counts = {variant.codon: float(variant.count) for variant in entry["variants"].values()}
                 diversity = diversity_from_codon_counts(codon_counts)
                 if diversity["n_valid"] > 0:
-                    codon_divs.append(diversity)
+                    n_codons += 1
+                    sum_shannon += diversity["shannon"]
+                    sum_shannon_norm += diversity["shannon_norm"]
+                    sum_gini += diversity["gini_simpson"]
+                    sum_pi_nt += diversity["pi_nt"]
+                    sum_pi_aa += diversity["pi_aa"]
 
                 for variant in entry["variants"].values():
                     freq = (variant.count / depth) if depth else 0.0
@@ -181,12 +189,12 @@ def write_stats_tsv(
                     "SB_P": _blank(),
                     "FLAGS": _blank(),
                     "COVERAGE": _blank(),
-                    "SHANNON": _fmt(mean_or_zero(d["shannon"] for d in codon_divs)),
-                    "SHANNON_NORM": _fmt(mean_or_zero(d["shannon_norm"] for d in codon_divs)),
-                    "GINI_SIMPSON": _fmt(mean_or_zero(d["gini_simpson"] for d in codon_divs)),
-                    "PI_NT": _fmt(mean_or_zero(d["pi_nt"] for d in codon_divs)),
-                    "PI_AA": _fmt(mean_or_zero(d["pi_aa"] for d in codon_divs)),
+                    "SHANNON": _fmt(sum_shannon / n_codons if n_codons else 0.0),
+                    "SHANNON_NORM": _fmt(sum_shannon_norm / n_codons if n_codons else 0.0),
+                    "GINI_SIMPSON": _fmt(sum_gini / n_codons if n_codons else 0.0),
+                    "PI_NT": _fmt(sum_pi_nt / n_codons if n_codons else 0.0),
+                    "PI_AA": _fmt(sum_pi_aa / n_codons if n_codons else 0.0),
                     "N_TYPES": _blank(),
-                    "N_CODONS": len(codon_divs),
+                    "N_CODONS": n_codons,
                 }
             )

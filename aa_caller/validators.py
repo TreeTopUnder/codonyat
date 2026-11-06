@@ -33,16 +33,20 @@ def validate_reference_file(
     ``protein_name`` may be one name, a comma-separated list, or ``all``
     (which only requires the FASTA to be readable).
     """
-    records = list(SeqIO.parse(str(path), "fasta"))
-    if not records:
+    record_count = 0
+    annotated_names: set[str] = set()
+    for record in SeqIO.parse(str(path), "fasta"):
+        record_count += 1
+        if annotation_path is None:
+            annotated_names.update(
+                protein.name for protein in proteins_from_fasta_record(record)
+            )
+    if record_count == 0:
         raise ValueError(f"Reference file {path} is empty or not FASTA")
 
     if annotation_path:
         return
 
-    annotated_names = {
-        protein.name for record in records for protein in proteins_from_fasta_record(record)
-    }
     for name in protein_name.split(","):
         name = name.strip()
         if not name or name.lower() == "all":

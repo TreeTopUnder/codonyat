@@ -2,6 +2,27 @@
 
 All notable changes to codonyat are documented in this file.
 
+## [1.3.2] - 2026-11-06
+
+Research use only. No clinical or resistance claims.
+
+### Fixed
+- **Memory no longer scales with sample size.** SAM records are streamed and
+  aggregated instead of being retained in `SamContainer.reads`. A 1 kb read
+  previously cost ~90–100 KB (mostly a per-base reference→read dict); 2,000
+  such reads used ~181 MB. The default TSV/XML/stats/AAVF outputs are unchanged.
+- Each read is now matched only against codons inside its aligned reference
+  span, removing the previous reads × protein-codons scan.
+- `SamEntry` uses a compact CIGAR block index instead of a per-base mapping and
+  decodes qualities lazily (only when `--min-baseq` is set).
+- XML, AAVF, and stats outputs are written incrementally; reference validation
+  streams the FASTA instead of loading every record.
+
+### Changed
+- `SamContainer.load()` no longer materialises reads. `SamContainer.reads` is a
+  lazy, read-only sequence: `len()`, iteration, and indexing still work; callers
+  that appended to the old list must assign a list explicitly.
+
 ## [1.3.1] - 2026-10-16
 
 Research use only. No clinical or resistance claims.

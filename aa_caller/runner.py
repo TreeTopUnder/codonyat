@@ -90,7 +90,6 @@ def call_variants(
         min_baseq=min_baseq,
         collapsed_read_counts=collapsed_read_counts,
     )
-    container.load()
     proteins = resolve_protein_targets(protein_spec, reference)
     protein_names = [item.name for item in proteins]
     container.calculate_for_proteins(proteins, reference)

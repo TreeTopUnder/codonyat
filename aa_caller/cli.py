@@ -108,8 +108,6 @@ def main() -> None:
         min_baseq=args.min_baseq,
         collapsed_read_counts=args.collapsed_read_counts,
     )
-    container.load()
-
     logger.info("Calculating %s variant frequencies", ",".join(protein_names))
     container.calculate_for_proteins(proteins, reference)
 

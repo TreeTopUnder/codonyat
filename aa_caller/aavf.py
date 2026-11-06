@@ -69,7 +69,7 @@ def write_aavf(
         f"##contig=<ID={record_id.replace(':', '|')},length={len(reference.sequences[record_id])}>"
         for record_id in reference.record_ids
     ]
-    lines = [
+    header_lines = [
         "##fileformat=AAVFv1.0",
         f"##fileDate={dated}",
         f"##source=codonyat-{PACKAGE_VERSION} (research use only)",
@@ -88,78 +88,82 @@ def write_aavf(
         "#CHROM\tGENE\tPOS\tREF\tALT\tFILTER\tALT_FREQ\tCOVERAGE\tINFO",
     ]
 
-    for protein_name, entries in protein_pairs:
-        # aa_pos then genomic position; keeps GENE blocks contiguous.
-        ordered = sorted(
-            entries.items(),
-            key=lambda item: (item[1].get("aa_pos", item[0]), item[0]),
-        )
-        for pos, entry in ordered:
-            depth = int(entry["depth"])
-            if depth <= 0:
-                continue
-            record_id = str(entry.get("record_id", reference.id)).replace(":", "|")
-            gene = protein_name.replace(":", "|")
-            aa_pos = int(entry.get("aa_pos", 0)) or "."
-            ref_codon = reference.get_seq_at(
-                pos, 3, entry.get("record_id"), positions=entry.get("codon_coords")
+    # Stream rows instead of accumulating the whole file in a list; output can
+    # be large when many variants are called and there is no need to hold it.
+    with open(output_path, "w") as handle:
+        handle.write("\n".join(header_lines) + "\n")
+
+        for protein_name, entries in protein_pairs:
+            # aa_pos then genomic position; keeps GENE blocks contiguous.
+            ordered = sorted(
+                entries.items(),
+                key=lambda item: (item[1].get("aa_pos", item[0]), item[0]),
             )
-            ref_aa = aavf_amino_acid(ref_codon) if ref_codon else "X"
-            fw_depth = int(entry["fw_depth"])
-            rv_depth = int(entry["rv_depth"])
-            sr = (fw_depth / rv_depth) if rv_depth else 0.0
-
-            by_aa: dict[str, list[Variant]] = defaultdict(list)
-            for variant in entry["variants"].values():
-                by_aa[aavf_amino_acid(variant.codon)].append(variant)
-
-            for alt_aa, variants in by_aa.items():
-                alt_count = sum(v.count for v in variants)
-                alt_fw = sum(v.fw_reads for v in variants)
-                alt_rv = sum(v.rv_reads for v in variants)
-                alt_freq = (alt_count / depth) if depth else 0.0
-                flags, _p = classify_flags(
-                    freq=alt_freq,
-                    coverage=depth,
-                    fw=alt_fw,
-                    rv=alt_rv,
-                    other_fw=fw_depth - alt_fw,
-                    other_rv=rv_depth - alt_rv,
-                    min_freq=min_freq,
-                    min_coverage=min_coverage,
-                    sb_alpha=sb_alpha,
+            for pos, entry in ordered:
+                depth = int(entry["depth"])
+                if depth <= 0:
+                    continue
+                record_id = str(entry.get("record_id", reference.id)).replace(":", "|")
+                gene = protein_name.replace(":", "|")
+                aa_pos = int(entry.get("aa_pos", 0)) or "."
+                ref_codon = reference.get_seq_at(
+                    pos, 3, entry.get("record_id"), positions=entry.get("codon_coords")
                 )
-                filter_field = ";".join(flags) if flags else "PASS"
-                ac_parts = []
-                acc_parts = []
-                acf_parts = []
-                for variant in variants:
-                    codon = variant.codon
-                    labelled = mark_changed_bases(ref_codon, codon) if is_acgt_codon(codon) else codon.lower()
-                    ac_parts.append(labelled)
-                    acc_parts.append(str(int(variant.count)))
-                    acf_parts.append(_fmt_float(variant.count / depth if depth else 0.0))
-                info = (
-                    f"RC={ref_codon.lower()};"
-                    f"AC={','.join(ac_parts)};"
-                    f"ACC={','.join(acc_parts)};"
-                    f"ACF={','.join(acf_parts)};"
-                    f"FWC={fw_depth};RVC={rv_depth};SR={_fmt_float(sr)}"
-                )
-                lines.append(
-                    "\t".join(
-                        [
-                            record_id,
-                            gene,
-                            str(aa_pos),
-                            ref_aa,
-                            alt_aa,
-                            filter_field,
-                            _fmt_float(alt_freq),
-                            str(depth),
-                            info,
-                        ]
+                ref_aa = aavf_amino_acid(ref_codon) if ref_codon else "X"
+                fw_depth = int(entry["fw_depth"])
+                rv_depth = int(entry["rv_depth"])
+                sr = (fw_depth / rv_depth) if rv_depth else 0.0
+
+                by_aa: dict[str, list[Variant]] = defaultdict(list)
+                for variant in entry["variants"].values():
+                    by_aa[aavf_amino_acid(variant.codon)].append(variant)
+
+                for alt_aa, variants in by_aa.items():
+                    alt_count = sum(v.count for v in variants)
+                    alt_fw = sum(v.fw_reads for v in variants)
+                    alt_rv = sum(v.rv_reads for v in variants)
+                    alt_freq = (alt_count / depth) if depth else 0.0
+                    flags, _p = classify_flags(
+                        freq=alt_freq,
+                        coverage=depth,
+                        fw=alt_fw,
+                        rv=alt_rv,
+                        other_fw=fw_depth - alt_fw,
+                        other_rv=rv_depth - alt_rv,
+                        min_freq=min_freq,
+                        min_coverage=min_coverage,
+                        sb_alpha=sb_alpha,
                     )
-                )
-
-    output_path.write_text("\n".join(lines) + "\n")
+                    filter_field = ";".join(flags) if flags else "PASS"
+                    ac_parts = []
+                    acc_parts = []
+                    acf_parts = []
+                    for variant in variants:
+                        codon = variant.codon
+                        labelled = mark_changed_bases(ref_codon, codon) if is_acgt_codon(codon) else codon.lower()
+                        ac_parts.append(labelled)
+                        acc_parts.append(str(int(variant.count)))
+                        acf_parts.append(_fmt_float(variant.count / depth if depth else 0.0))
+                    info = (
+                        f"RC={ref_codon.lower()};"
+                        f"AC={','.join(ac_parts)};"
+                        f"ACC={','.join(acc_parts)};"
+                        f"ACF={','.join(acf_parts)};"
+                        f"FWC={fw_depth};RVC={rv_depth};SR={_fmt_float(sr)}"
+                    )
+                    handle.write(
+                        "\t".join(
+                            [
+                                record_id,
+                                gene,
+                                str(aa_pos),
+                                ref_aa,
+                                alt_aa,
+                                filter_field,
+                                _fmt_float(alt_freq),
+                                str(depth),
+                                info,
+                            ]
+                        )
+                        + "\n"
+                    )
