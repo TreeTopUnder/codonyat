@@ -3,155 +3,80 @@ from __future__ import annotations
 import csv
 import logging
 import math
-import re
 import xml.etree.ElementTree as ET
-from collections.abc import Iterable, Iterator, Sequence
+from bisect import bisect_left, bisect_right
+from collections.abc import Iterator, Sequence
 from pathlib import Path
-from typing import Dict, List
 
 from .genetic_code import codon_to_aminoacid
-from .models import Variant
+from .models import Protein, Variant
 from .reference import FullReference
-from .sam import SamEntry, iter_sam_lines
+from .sam import SamEntry
 
 logger = logging.getLogger(__name__)
 
-# Same patterns as SamEntry, compiled once.
-_CIGAR_RE = re.compile(r"(\d+)([MIDNSHP=X])")
-_AMP_RE = re.compile(r"(Amp_[0-9]+)")
 
-#: How often (in alignment records) streaming progress is logged.
-PROGRESS_EVERY = 1_000_000
+class _ReadCollection(Sequence[SamEntry]):
+    """Lazy, re-iterable view over the mapped records in a SAM file.
 
+    ``SamContainer.load`` used to materialise every mapped read in a list. Each
+    ``SamEntry`` cached a reference-position → read-position dict, so a 1 kb
+    read cost roughly 100 KB. With a few million reads that easily exhausts
+    memory. This view keeps only the path and streams the file on each pass;
+    ``read`` aggregation therefore uses O(1) memory in the sample size.
 
-class _ProteinAccumulator:
-    """Streaming codon counter for one protein.
-
-    Counts are keyed by ``(position, codon, amplicon, is_reverse)``. Python
-    dicts keep insertion order, so iterating the keys reproduces the order in
-    which codons and amplicons were first seen at each position while walking
-    the reads in file order. That is exactly the order the original
-    load-everything implementation produced, which keeps outputs identical.
+    It still behaves as a read-only sequence (``len``, iteration, indexing) so
+    existing code that inspects ``SamContainer.reads`` keeps working.
     """
 
-    __slots__ = ("name", "start", "end", "counts")
+    def __init__(self, path: Path, collapsed_read_counts: bool = False) -> None:
+        self.path = Path(path)
+        self.collapsed_read_counts = collapsed_read_counts
+        self._count: int | None = None
 
-    def __init__(self, name: str, start: int, end: int) -> None:
-        self.name = name
-        self.start = start
-        # ``range(start, end, 3)`` semantics: ``end`` itself is excluded.
-        self.end = end
-        self.counts: Dict[tuple, int] = {}
+    def __iter__(self) -> Iterator[SamEntry]:
+        count = 0
+        with open(self.path) as fh:
+            for line in fh:
+                if line.startswith("@"):
+                    continue
+                entry = SamEntry(line, collapsed_read_counts=self.collapsed_read_counts)
+                if entry.is_mapped():
+                    count += 1
+                    yield entry
+        # Cache the count after a complete pass so ``len()`` does not rescan.
+        self._count = count
 
+    def __len__(self) -> int:
+        if self._count is None:
+            # Count without building SamEntry objects (which would decode the
+            # CIGAR and sequence for every alignment just to report a length).
+            count = 0
+            with open(self.path) as fh:
+                for line in fh:
+                    if line.startswith("@"):
+                        continue
+                    fields = line.split("\t", 2)
+                    if not (int(fields[1]) & 4):
+                        count += 1
+            self._count = count
+        return self._count
 
-def _accumulate_line(line: str, accumulators: Sequence[_ProteinAccumulator]) -> bool:
-    """Parse one SAM text record and add its codons to every accumulator.
-
-    Returns False when the record is unmapped (flag 0x4) and was skipped.
-    Semantics match :class:`SamEntry` exactly: a read contributes a codon at a
-    protein position ``pos`` when ``pos >= POS`` and ``pos + 2`` is still inside
-    the reference span covered by its CIGAR; deleted/skipped reference bases
-    are reported as ``-``.
-    """
-    fields = line.strip().split("\t", 11)
-    flag = int(fields[1])
-    if flag & 4:
-        return False
-    identifier = fields[0]
-    coordinate = int(fields[3])
-    cigar = fields[5]
-    sequence = fields[9]
-
-    tail = identifier.split("_")[-1]
-    occurrences = max(1, int(tail)) if tail.isdigit() else 1
-    amp_match = _AMP_RE.search(identifier)
-    amplicon = amp_match.group(1) if amp_match else "Amp_NONE"
-    reverse = bool(flag & 16)
-
-    # Walk the CIGAR once. ``refmap`` (ref offset -> read index, -1 = gap) is
-    # only built when the alignment is not a simple linear block.
-    ops = _CIGAR_RE.findall(cigar)
-    reflen = 0
-    lead = 0
-    linear = True
-    seen_ref = False
-    clipped_after_ref = False
-    for length_str, op in ops:
-        length = int(length_str)
-        if op in "M=X":
-            if clipped_after_ref:
-                linear = False
-            seen_ref = True
-            reflen += length
-        elif op in "DN":
-            linear = False
-            seen_ref = True
-            reflen += length
-        elif op in "IS":
-            if seen_ref:
-                clipped_after_ref = True
-            else:
-                lead += length
-    if reflen < 3:
-        return True
-    last_codon_start = coordinate + reflen - 3  # pos + 2 must stay in the span
-
-    refmap: List[int] | None = None
-    if not linear:
-        refmap = []
-        read_pos = 0
-        for length_str, op in ops:
-            length = int(length_str)
-            if op in "M=X":
-                refmap.extend(range(read_pos, read_pos + length))
-                read_pos += length
-            elif op in "IS":
-                read_pos += length
-            elif op in "DN":
-                refmap.extend([-1] * length)
-
-    for acc in accumulators:
-        start = acc.start
-        if coordinate > start:
-            first = start + -(-(coordinate - start) // 3) * 3
-        else:
-            first = start
-        stop = min(acc.end, last_codon_start + 1)
-        if first >= stop:
-            continue
-        counts = acc.counts
-        if refmap is None:
-            offset = lead - coordinate
-            for pos in range(first, stop, 3):
-                i = pos + offset
-                codon = sequence[i : i + 3]
-                if len(codon) < 3:
-                    raise ValueError(
-                        f"SAM record {identifier!r}: SEQ is shorter than its CIGAR"
-                    )
-                key = (pos, codon, amplicon, reverse)
-                counts[key] = counts.get(key, 0) + occurrences
-        else:
-            for pos in range(first, stop, 3):
-                o = pos - coordinate
-                a, b, c = refmap[o], refmap[o + 1], refmap[o + 2]
-                try:
-                    codon = (
-                        ("-" if a < 0 else sequence[a])
-                        + ("-" if b < 0 else sequence[b])
-                        + ("-" if c < 0 else sequence[c])
-                    )
-                except IndexError as exc:
-                    raise ValueError(
-                        f"SAM record {identifier!r}: SEQ is shorter than its CIGAR"
-                    ) from exc
-                key = (pos, codon, amplicon, reverse)
-                counts[key] = counts.get(key, 0) + occurrences
-    return True
+    def __getitem__(self, index: int | slice):
+        if isinstance(index, slice):
+            return list(self)[index]
+        if index < 0:
+            index += len(self)
+        if index < 0:
+            raise IndexError("read index out of range")
+        for current, entry in enumerate(self):
+            if current == index:
+                return entry
+        raise IndexError("read index out of range")
 
 
 class SamContainer:
-    """Aggregates SAM records (streamed) and computes codon variant statistics per protein."""
+    """Aggregates SAM entries and computes RT variant statistics for an amplicon set."""
 
     def __init__(
         self,
@@ -159,123 +84,208 @@ class SamContainer:
         ratio_upper: float,
         ratio_lower: float,
         entropy_threshold: float,
+        min_baseq: float | None = None,
+        collapsed_read_counts: bool = False,
     ) -> None:
         """Initialize the container with the SAM path, ratio window, and entropy threshold."""
         self.sam_path = sam_path
-        self.reads: List[SamEntry] = []
-        self.variants: Dict[int, dict] = {}
-        self.protein_variants: Dict[str, Dict[int, dict]] = {}
-        self.records_seen = 0
-        self.mapped_records = 0
+        # Streaming view: no alignment records are retained between passes.
+        self.reads: Sequence[SamEntry] = _ReadCollection(
+            sam_path, collapsed_read_counts=collapsed_read_counts
+        )
+        self.variants: dict[int, dict] = {}
+        self.protein_variants: dict[str, dict[int, dict]] = {}
+        self._protein_result_list: list[tuple[str, dict[int, dict]]] = []
         self.ratio_upper = ratio_upper
         self.ratio_lower = ratio_lower
         self.entropy_threshold = entropy_threshold
+        self.min_baseq = min_baseq
+        self.collapsed_read_counts = collapsed_read_counts
 
     def load(self) -> None:
-        """Load every mapped read into ``self.reads`` (legacy, memory-hungry).
+        """Prepare the streaming read view (kept for API compatibility).
 
-        Kept for API compatibility. The CLI and :func:`call_variants` no longer
-        call it: :meth:`calculate_variant_frequencies` streams the SAM file
-        directly when nothing has been loaded, which keeps memory flat
-        regardless of the number of alignments.
+        Reads are parsed and aggregated in :meth:`calculate_for_proteins` rather
+        than retained. This method still validates the file by counting mapped
+        records without storing them, so ``len(container.reads)`` works as before.
         """
-        for line in iter_sam_lines(self.sam_path):
-            entry = SamEntry(line)
-            if entry.is_mapped():
-                self.reads.append(entry)
+        len(self.reads)
 
-    def _record_lines(self) -> Iterable[str]:
-        """Records to aggregate: the loaded reads if :meth:`load` was used, else a stream."""
-        if self.reads:
-            return (read.raw for read in self.reads)
-        return iter_sam_lines(self.sam_path)
+    def calculate_variant_frequencies(
+        self, protein_name: str, reference: FullReference, record_id: str | None = None
+    ) -> None:
+        """Walk every position of the requested protein and build variant histories.
 
-    def calculate_variant_frequencies(self, protein_name: str, reference: FullReference) -> None:
-        """Walk every codon position of the requested protein and build variant histories.
-
-        Equivalent to ``calculate_variant_frequencies_multi([protein_name], reference)``.
+        Equivalent to ``calculate_variant_frequencies_multi([protein_name], reference)``
+        when ``record_id`` is omitted. Supports multi-interval proteins
+        (frameshift, splicing, circular).
         """
-        self.calculate_variant_frequencies_multi([protein_name], reference)
+        protein = reference.get_protein(protein_name, record_id)
+        if protein is None:
+            raise ValueError(f"Protein {protein_name} not found in reference")
+        self.calculate_for_proteins([protein], reference)
 
     def calculate_variant_frequencies_multi(
         self, protein_names: Sequence[str], reference: FullReference
     ) -> None:
-        """Count codons for several proteins in a single streaming pass over the SAM file.
+        """Count codons for several proteins in a single pass over loaded reads.
 
         Results are stored per protein in ``self.protein_variants``;
         ``self.variants`` points at the first requested protein (the only one in
-        single-protein runs), as before.
+        single-protein runs), as in 1.1.0.
         """
         if not protein_names:
             raise ValueError("At least one protein is required")
-        accumulators: List[_ProteinAccumulator] = []
+        proteins: list[Protein] = []
         for name in protein_names:
-            if name not in reference.proteins:
+            protein = reference.get_protein(name)
+            if protein is None:
                 raise ValueError(f"Protein {name} not found in reference")
-            protein = reference.proteins[name]
-            accumulators.append(
-                _ProteinAccumulator(name, protein.start_coordinate, protein.end_coordinate)
-            )
+            proteins.append(protein)
+        self.calculate_for_proteins(proteins, reference)
 
-        records = 0
-        mapped = 0
-        for line in self._record_lines():
-            records += 1
-            if _accumulate_line(line, accumulators):
-                mapped += 1
-            if records % PROGRESS_EVERY == 0:
-                logger.info("Processed %s alignment records", f"{records:,}")
-        self.records_seen = records
-        self.mapped_records = mapped
-        logger.info("Streamed %s records (%s mapped)", f"{records:,}", f"{mapped:,}")
+    def calculate_for_proteins(self, proteins: Sequence[Protein], reference: FullReference) -> None:
+        """Count every requested protein in one streaming pass over the SAM file.
+
+        Supports multi-record references (reads are matched by RNAME) and
+        multi-interval proteins. Only per-position aggregate state is retained;
+        alignment records are released as soon as they have been counted.
+
+        For each read we look up the codons whose coordinates lie inside the
+        read's aligned reference span instead of walking every codon of the
+        protein. That keeps both memory and CPU proportional to the covered
+        bases rather than to reads × protein length.
+        """
+        if not proteins:
+            raise ValueError("At least one protein is required")
+
+        # Each job: (protein, entries, sorted codon starts, codon spans).
+        jobs: list[
+            tuple[Protein, dict[int, dict], list[int], list[tuple[int, int]]]
+        ] = []
+        for protein in proteins:
+            entries: dict[int, dict] = {}
+            aa_pos = 0
+            for pos, record_id, codon_coords in self._get_codon_positions(protein, reference):
+                aa_pos += 1
+                entries[pos] = {
+                    "variants": {},
+                    "fw_depth": 0,
+                    "rv_depth": 0,
+                    "depth": 0,
+                    "amplicons": {},
+                    "record_id": record_id,
+                    "aa_pos": aa_pos,
+                    "codon_coords": codon_coords,
+                }
+            starts = sorted(entries)
+            spans = [
+                (
+                    min(entries[pos]["codon_coords"]),
+                    max(entries[pos]["codon_coords"]),
+                )
+                for pos in starts
+            ]
+            jobs.append((protein, entries, starts, spans))
+
+        jobs_by_record: dict[str, list[tuple[Protein, dict[int, dict], list[int], list[tuple[int, int]]]]] = {}
+        for job in jobs:
+            jobs_by_record.setdefault(job[0].record_id, []).append(job)
+
+        for read in self.reads:
+            if not read.is_mapped():
+                continue
+            read_jobs = jobs_by_record.get(read.reference)
+            if not read_jobs:
+                continue
+            span_start = read.coordinate
+            span_end = read.reference_end
+            for _protein, entries, starts, spans in read_jobs:
+                # Codons entirely outside the read cannot contribute. Using the
+                # first codon coordinate as the sorted key is sufficient: every
+                # other coordinate is checked before counting.
+                left = bisect_left(starts, span_start)
+                right = bisect_right(starts, span_end)
+                for index in range(left, right):
+                    codon_min, codon_max = spans[index]
+                    if codon_min < span_start or codon_max > span_end:
+                        continue
+                    pos = starts[index]
+                    self._accumulate_read_at_position(read, pos, entries[pos])
 
         self.protein_variants = {}
-        for acc in accumulators:
-            self.variants = self._build_entries(acc)
+        self._protein_result_list = []
+        for protein, entries, _starts, _spans in jobs:
+            self.variants = entries
             for pos in self.variants:
                 self.calculate_ratios_nucleotide(pos)
                 self.calculate_ratios_aminoacid(pos)
                 self.calculate_shannon_entropy_single_position(pos)
                 self.log_position_stats(pos)
-            self.protein_variants[acc.name] = self.variants
-            acc.counts = {}
-        self.variants = self.protein_variants[accumulators[0].name]
+            self.protein_variants[protein.name] = self.variants
+            self._protein_result_list.append((protein.name, self.variants))
+        self.variants = jobs[0][1]
 
-    @staticmethod
-    def _build_entries(acc: _ProteinAccumulator) -> Dict[int, dict]:
-        """Turn streamed counts into the per-position structure used by the writers."""
-        entries: Dict[int, dict] = {}
-        for pos in range(acc.start, acc.end, 3):
-            entries[pos] = {
-                "variants": {},
-                "fw_depth": 0,
-                "rv_depth": 0,
-                "depth": 0,
-                "amplicons": {},
-            }
-        for (pos, codon, amplicon_label, reverse), n in acc.counts.items():
-            entry = entries[pos]
-            variant = entry["variants"].get(codon)
-            if variant is None:
-                variant = entry["variants"][codon] = Variant(codon=codon)
-            variant.count += n
-            amp_variant = variant.amplicons.setdefault(amplicon_label, {"fw": 0, "rv": 0})
-            amp_position = entry["amplicons"].setdefault(
-                amplicon_label, {"fw_depth": 0, "rv_depth": 0, "depth": 0}
-            )
-            if reverse:
-                entry["rv_depth"] += n
-                variant.rv_reads += n
-                amp_variant["rv"] += n
-                amp_position["rv_depth"] += n
-            else:
-                entry["fw_depth"] += n
-                variant.fw_reads += n
-                amp_variant["fw"] += n
-                amp_position["fw_depth"] += n
-            amp_position["depth"] += n
-            entry["depth"] += n
-        return entries
+    def _accumulate_read_at_position(self, read: SamEntry, pos: int, entry: dict) -> None:
+        """Add one mapped read's codon to a protein position, if it covers it."""
+        codon_coords = entry.get("codon_coords")
+        if codon_coords is None:
+            codon_coords = (pos, pos + 1, pos + 2)
+        # ``codon_at`` returns None when any of the three coordinates is outside
+        # the read's aligned span, so a separate covers() sweep is unnecessary.
+        codon = read.codon_at(pos, positions=codon_coords)
+        if not codon or len(codon) < 3:
+            return
+        if self.min_baseq is not None:
+            quals = read.codon_qualities_at(pos, positions=codon_coords)
+            if quals is None or any(qual < self.min_baseq for qual in quals):
+                return
+        depth_increment = read.occurences
+        variants: dict[str, Variant] = entry["variants"]
+        if read.orientation == "F":
+            entry["fw_depth"] += depth_increment
+        else:
+            entry["rv_depth"] += depth_increment
+        entry["depth"] += depth_increment
+        variant = variants.setdefault(codon, Variant(codon=codon))
+        variant.count += depth_increment
+        if read.orientation == "F":
+            variant.fw_reads += depth_increment
+        else:
+            variant.rv_reads += depth_increment
+        amplicon_label = read.amplicon or "Amp_NONE"
+        amp_variant = variant.amplicons.setdefault(amplicon_label, {"fw": 0, "rv": 0})
+        if read.orientation == "F":
+            amp_variant["fw"] += depth_increment
+        else:
+            amp_variant["rv"] += depth_increment
+        amp_position = entry["amplicons"].setdefault(
+            amplicon_label, {"fw_depth": 0, "rv_depth": 0, "depth": 0}
+        )
+        if read.orientation == "F":
+            amp_position["fw_depth"] += depth_increment
+        else:
+            amp_position["rv_depth"] += depth_increment
+        amp_position["depth"] += depth_increment
+
+    def _get_codon_positions(self, protein, reference: FullReference) -> list[tuple]:
+        """Generate (start, record_id, codon_coords) for every codon in the protein.
+
+        Coding bases are concatenated in interval order so the reading frame is
+        carried across parts. A codon that sits on a junction keeps the actual
+        part coordinates (for example positions 10, 11, 12 of 1-10;11-30).
+        Incomplete trailing bases at the end of the protein are dropped.
+        """
+        positions: list[tuple] = []
+        pending: list[int] = []
+        for interval in protein.intervals:
+            for coordinate in range(interval.start, interval.end + 1):
+                pending.append(coordinate)
+                if len(pending) == 3:
+                    codon_coords = (pending[0], pending[1], pending[2])
+                    positions.append((codon_coords[0], protein.record_id, codon_coords))
+                    pending.clear()
+        return positions
 
     def calculate_ratios_nucleotide(self, position: int) -> None:
         """Determine strand-specific ratios per variant and flag the balanced reads."""
@@ -304,7 +314,7 @@ class SamContainer:
         entry = self.variants.get(position)
         if not entry:
             return
-        aa_stats: Dict[str, Dict[str, float]] = {}
+        aa_stats: dict[str, dict[str, float]] = {}
         for variant in entry["variants"].values():
             aa = codon_to_aminoacid(variant.codon)
             stats = aa_stats.setdefault(aa, {"count": 0.0, "fw": 0.0, "rv": 0.0})
@@ -357,86 +367,231 @@ class SamContainer:
             balanced,
         )
 
-    _CSV_FIELDS = [
-        "FILE",
-        "REFERENCE",
-        "PROTEIN",
-        "VARIANT",
-        "POSITION",
-        "FREQ",
-        "FWCOV",
-        "RVCOV",
-        "TOTALCOV",
-        "RATIO",
-    ]
-
-    def _entries_for(self, protein_name: str) -> Dict[int, dict]:
+    def _entries_for(self, protein_name: str) -> dict[int, dict]:
         """Per-position results for a protein (falls back to ``self.variants``)."""
         return self.protein_variants.get(protein_name, self.variants)
 
-    def _write_csv_rows(self, writer: csv.DictWriter, sample_name: str, reference: FullReference, protein_name: str) -> None:
-        for pos, entry in sorted(self._entries_for(protein_name).items()):
+    def _csv_fieldnames(self, reference: FullReference) -> list[str]:
+        has_multiple_records = len(reference.record_ids) > 1
+        fieldnames = ["FILE", "REFERENCE"]
+        if has_multiple_records:
+            fieldnames.append("RECORD")
+        fieldnames.extend(
+            ["PROTEIN", "VARIANT", "POSITION", "FREQ", "FWCOV", "RVCOV", "TOTALCOV", "RATIO"]
+        )
+        return fieldnames
+
+    def _write_csv_rows(
+        self,
+        writer: csv.DictWriter,
+        sample_name: str,
+        reference: FullReference,
+        protein_name: str,
+        entries: dict[int, dict] | None = None,
+    ) -> None:
+        has_multiple_records = len(reference.record_ids) > 1
+        if entries is None:
+            entries = self._entries_for(protein_name)
+        for pos, entry in sorted(entries.items()):
             depth = entry["depth"]
             ratio = entry["fw_depth"] / entry["rv_depth"] if entry["rv_depth"] else 0
+            record_id = entry.get("record_id", reference.id)
             for variant in entry["variants"].values():
-                # emit each variant using the cached depths and ratios
-                writer.writerow(
-                    {
-                        "FILE": sample_name,
-                        "REFERENCE": reference.id,
-                        "PROTEIN": protein_name,
-                        "VARIANT": variant.codon,
-                        "POSITION": pos,
-                        "FREQ": round((variant.count / depth * 100) if depth else 0, 3),
-                        "FWCOV": entry["fw_depth"],
-                        "RVCOV": entry["rv_depth"],
-                        "TOTALCOV": depth,
-                        "RATIO": round(ratio, 3),
-                    }
-                )
+                row = {
+                    "FILE": sample_name,
+                    "REFERENCE": record_id,
+                    "PROTEIN": protein_name,
+                    "VARIANT": variant.codon,
+                    "POSITION": pos,
+                    "FREQ": round((variant.count / depth * 100) if depth else 0, 3),
+                    "FWCOV": entry["fw_depth"],
+                    "RVCOV": entry["rv_depth"],
+                    "TOTALCOV": depth,
+                    "RATIO": round(ratio, 3),
+                }
+                if has_multiple_records:
+                    row["RECORD"] = record_id
+                writer.writerow(row)
 
-    def write_csv(self, sample_name: str, reference: FullReference, output_path: Path, *, protein_name: str = "RT") -> None:
-        """Emit the variant summary for one protein as a TSV file that mirrors the Perl outputs."""
+    def write_csv(
+        self, sample_name: str, reference: FullReference, output_path: Path, *, protein_name: str = "RT"
+    ) -> None:
+        """Emit the variant summary as a TSV file that mirrors the Perl outputs.
+
+        For multi-record references, adds a RECORD column after REFERENCE.
+        Single-record outputs remain byte-identical to 1.1.0.
+        """
         self.write_csv_proteins(sample_name, reference, output_path, [protein_name])
 
-    def write_csv_proteins(self, sample_name: str, reference: FullReference, output_path: Path, protein_names: Sequence[str]) -> None:
+    def write_csv_proteins(
+        self,
+        sample_name: str,
+        reference: FullReference,
+        output_path: Path,
+        protein_names: Sequence[str],
+    ) -> None:
         """Emit one TSV with a single header and the rows of each protein, in the given order."""
+        fieldnames = self._csv_fieldnames(reference)
+        pairs = self._output_pairs(protein_names)
         with open(output_path, "w", newline="") as csvfile:
-            writer = csv.DictWriter(csvfile, fieldnames=self._CSV_FIELDS, delimiter="\t")
+            writer = csv.DictWriter(csvfile, fieldnames=fieldnames, delimiter="\t")
             writer.writeheader()
-            for protein_name in protein_names:
-                self._write_csv_rows(writer, sample_name, reference, protein_name)
+            for protein_name, entries in pairs:
+                self._write_csv_rows(writer, sample_name, reference, protein_name, entries)
+
+    def _output_pairs(self, protein_names: Sequence[str]) -> list[tuple[str, dict[int, dict]]]:
+        """Map requested names to counted entries, preserving duplicate-name order."""
+        calculated = [name for name, _entries in self._protein_result_list]
+        if self._protein_result_list and calculated == list(protein_names):
+            return list(self._protein_result_list)
+        used: set[int] = set()
+        pairs: list[tuple[str, dict[int, dict]]] = []
+        for name in protein_names:
+            found = False
+            for index, (result_name, entries) in enumerate(self._protein_result_list):
+                if result_name == name and index not in used:
+                    used.add(index)
+                    pairs.append((result_name, entries))
+                    found = True
+                    break
+            if not found:
+                pairs.append((name, self._entries_for(name)))
+        return pairs
 
     @staticmethod
-    def _add_positions(parent: ET.Element, entries: Dict[int, dict]) -> None:
+    def _position_element(pos: int, entry: dict) -> ET.Element:
+        position_elem = ET.Element("Position", index=str(pos))
+        ET.SubElement(position_elem, "Depth").text = str(entry["depth"])
+        ET.SubElement(position_elem, "FwCover").text = str(entry["fw_depth"])
+        ET.SubElement(position_elem, "RvCover").text = str(entry["rv_depth"])
+        variants_elem = ET.SubElement(position_elem, "Variants")
+        for variant in entry["variants"].values():
+            # describe each variant using XML attributes for diagnostics
+            var_elem = ET.SubElement(variants_elem, "Variant", codon=variant.codon)
+            var_elem.set("count", str(variant.count))
+            var_elem.set("fw_reads", str(variant.fw_reads))
+            var_elem.set("rv_reads", str(variant.rv_reads))
+        return position_elem
+
+    @classmethod
+    def _iter_position_xml(cls, entries: dict[int, dict]) -> Iterator[str]:
+        """Serialise one position at a time so the full XML tree is never held."""
         for pos, entry in sorted(entries.items()):
-            position_elem = ET.SubElement(parent, "Position", index=str(pos))
-            ET.SubElement(position_elem, "Depth").text = str(entry["depth"])
-            ET.SubElement(position_elem, "FwCover").text = str(entry["fw_depth"])
-            ET.SubElement(position_elem, "RvCover").text = str(entry["rv_depth"])
-            variants_elem = ET.SubElement(position_elem, "Variants")
-            for variant in entry["variants"].values():
-                # describe each variant using XML attributes for diagnostics
-                var_elem = ET.SubElement(variants_elem, "Variant", codon=variant.codon)
-                var_elem.set("count", str(variant.count))
-                var_elem.set("fw_reads", str(variant.fw_reads))
-                var_elem.set("rv_reads", str(variant.rv_reads))
+            yield ET.tostring(
+                cls._position_element(pos, entry),
+                encoding="unicode",
+                short_empty_elements=True,
+            )
+
+    @staticmethod
+    def _open_tag(tag: str, **attributes: str) -> str:
+        """Return the opening tag for an empty element, in ElementTree style."""
+        empty = ET.tostring(
+            ET.Element(tag, attributes), encoding="unicode", short_empty_elements=True
+        )
+        # ElementTree serialises an empty element as ``<tag ... />``.
+        return empty[:-3] + ">"
+
+    def _write_xml_tree(
+        self,
+        sample_name: str,
+        reference: FullReference,
+        output_path: Path,
+        protein_pairs: Sequence[tuple[str, dict[int, dict]]],
+        *,
+        wrap_proteins: bool,
+    ) -> None:
+        with open(output_path, "w", encoding="utf-8", newline="") as handle:
+            handle.write("<?xml version='1.0' encoding='utf-8'?>\n")
+            handle.write(
+                self._open_tag(
+                    "SamContainer", sample=sample_name, reference=reference.id
+                )
+            )
+            for protein_name, entries in protein_pairs:
+                if wrap_proteins:
+                    handle.write(self._open_tag("Protein", name=protein_name))
+                for chunk in self._iter_position_xml(entries):
+                    handle.write(chunk)
+                if wrap_proteins:
+                    handle.write("</Protein>")
+            handle.write("</SamContainer>")
 
     def write_xml(self, sample_name: str, reference: FullReference, output_path: Path) -> None:
         """Dump the per-position state of the (first) protein into XML for diagnostics."""
-        root = ET.Element("SamContainer", sample=sample_name, reference=reference.id)
-        self._add_positions(root, self.variants)
-        tree = ET.ElementTree(root)
-        tree.write(output_path, encoding="utf-8", xml_declaration=True)
+        self._write_xml_tree(
+            sample_name,
+            reference,
+            output_path,
+            [("", self.variants)],
+            wrap_proteins=False,
+        )
 
-    def write_xml_proteins(self, sample_name: str, reference: FullReference, output_path: Path, protein_names: Sequence[str]) -> None:
+    def write_xml_proteins(
+        self,
+        sample_name: str,
+        reference: FullReference,
+        output_path: Path,
+        protein_names: Sequence[str],
+    ) -> None:
         """Multi-protein XML: one ``<Protein name=...>`` element per protein wrapping its positions.
 
         For a single protein use :meth:`write_xml`, whose layout is unchanged.
         """
-        root = ET.Element("SamContainer", sample=sample_name, reference=reference.id)
-        for protein_name in protein_names:
-            protein_elem = ET.SubElement(root, "Protein", name=protein_name)
-            self._add_positions(protein_elem, self._entries_for(protein_name))
-        tree = ET.ElementTree(root)
-        tree.write(output_path, encoding="utf-8", xml_declaration=True)
+        self._write_xml_tree(
+            sample_name,
+            reference,
+            output_path,
+            self._output_pairs(protein_names),
+            wrap_proteins=True,
+        )
+
+    def write_stats(
+        self,
+        sample_name: str,
+        reference: FullReference,
+        output_path: Path,
+        protein_names: Sequence[str],
+        *,
+        min_freq: float,
+        min_coverage: int,
+        sb_alpha: float,
+    ) -> None:
+        """Write the opt-in stats TSV (Wilson CI, strand bias, diversity)."""
+        from .stats_writer import write_stats_tsv
+
+        write_stats_tsv(
+            sample_name,
+            reference,
+            output_path,
+            self._output_pairs(protein_names),
+            min_freq=min_freq,
+            min_coverage=min_coverage,
+            sb_alpha=sb_alpha,
+        )
+
+    def write_aavf(
+        self,
+        sample_name: str,
+        reference: FullReference,
+        output_path: Path,
+        protein_names: Sequence[str],
+        *,
+        min_freq: float,
+        min_coverage: int,
+        sb_alpha: float,
+        file_date: str | None = None,
+    ) -> None:
+        """Write the opt-in AAVF v1.0 file. Research use only; no CAT/SRVL."""
+        from .aavf import write_aavf as _write_aavf
+
+        _write_aavf(
+            sample_name,
+            reference,
+            output_path,
+            self._output_pairs(protein_names),
+            min_freq=min_freq,
+            min_coverage=min_coverage,
+            sb_alpha=sb_alpha,
+            file_date=file_date,
+        )

@@ -11,14 +11,13 @@ from pathlib import Path
 import pytest
 
 from aa_caller.app import (
+    DEFAULT_ENTROPY_THRESHOLD,
+    DEFAULT_RATIO_LOWER,
+    DEFAULT_RATIO_UPPER,
     FullReference,
     SamContainer,
-    DEFAULT_RATIO_UPPER,
-    DEFAULT_RATIO_LOWER,
-    DEFAULT_ENTROPY_THRESHOLD,
 )
 from aa_caller.runner import call_variants, call_variants_from_args
-
 
 # ---------------------------------------------------------------------------
 # Helpers to create synthetic test data
@@ -303,9 +302,7 @@ class TestRunnerAPI:
         assert result.xml_path == xml_out
         assert csv_out.exists()
         assert xml_out.exists()
-        # 1.1.0: records are streamed, not kept in memory
-        assert result.container.reads == []
-        assert result.container.mapped_records == 8
+        assert len(result.container.reads) == 8
         assert "Amp_1" in result.amplicons
 
     def test_call_variants_from_args_with_namespace(self, tmp_path: Path) -> None:
